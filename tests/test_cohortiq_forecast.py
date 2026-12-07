@@ -8,8 +8,10 @@ from cohortiq_forecast import (
     ForecastData,
     Pricing,
     ScenarioInputs,
+    cohort_1y_revenue_ltv,
     default_monthly_acquisitions,
     forecast_2027,
+    forecast_cohort_1y_revenue_ltv,
     latest_historical_pricing,
     resolve_acquisition_goals,
     resolve_pricing_inputs,
@@ -239,6 +241,168 @@ class ForecastEngineTests(unittest.TestCase):
         self.assertAlmostEqual(
             revenue_ltv("yearly", Pricing(77, 12, 100, 12), 36),
             177 + renewal_probability("yearly", 1, 100) * 100,
+        )
+
+    def test_cohort_one_year_ltv_uses_full_window_and_upfront_yearly_billing(self) -> None:
+        acquisitions = pd.DataFrame(
+            [
+                {
+                    "event_date": pd.Timestamp("2024-01-03"),
+                    "intro_price": 2,
+                    "intro_length": 2,
+                    "next_offer_price": 10,
+                    "next_offer_length": 2,
+                    "subscription_frequency": "monthly",
+                },
+                {
+                    "event_date": pd.Timestamp("2024-01-04"),
+                    "intro_price": 2,
+                    "intro_length": 2,
+                    "next_offer_price": 10,
+                    "next_offer_length": 2,
+                    "subscription_frequency": "monthly",
+                },
+                {
+                    "event_date": pd.Timestamp("2024-01-05"),
+                    "intro_price": 120,
+                    "intro_length": 12,
+                    "next_offer_price": 90,
+                    "next_offer_length": 12,
+                    "subscription_frequency": "yearly",
+                },
+                {
+                    "event_date": pd.Timestamp("2024-12-05"),
+                    "intro_price": 3,
+                    "intro_length": 3,
+                    "next_offer_price": 11,
+                    "next_offer_length": 1,
+                    "subscription_frequency": "monthly",
+                },
+            ]
+        )
+        retention = pd.DataFrame(
+            [
+                {
+                    "event_month": "2024-12",
+                    "subscription_frequency": "monthly",
+                    "renewal_ordinal": 1,
+                    "eligible_count": 1,
+                    "renewed_count": 1,
+                    "renewal_rate": 1.0,
+                }
+            ]
+        )
+        cohort_estimates = pd.DataFrame(
+            [
+                {
+                    "acquisition_month": "2024-01",
+                    "subscription_frequency": "monthly",
+                    "intro_length": 2,
+                    "next_offer_length": 2,
+                    "next_offer_price": 10,
+                    "acquired_count": 2,
+                    "renewal_ordinal": 1,
+                    "event_month": "2024-03",
+                    "estimated_retained_count": 1.0,
+                },
+                {
+                    "acquisition_month": "2024-01",
+                    "subscription_frequency": "monthly",
+                    "intro_length": 2,
+                    "next_offer_length": 2,
+                    "next_offer_price": 10,
+                    "acquired_count": 2,
+                    "renewal_ordinal": 2,
+                    "event_month": "2024-05",
+                    "estimated_retained_count": 0.5,
+                },
+            ]
+        )
+        data = ForecastData(
+            acquisitions=acquisitions,
+            acquisition_summary=self.data.acquisition_summary,
+            retention=retention,
+            cohort_estimates=cohort_estimates,
+            historical_revenue=self.data.historical_revenue,
+        )
+
+        result = cohort_1y_revenue_ltv(data).set_index("acquisition_month")
+
+        self.assertTrue(result.loc["2024-01", "is_matured"])
+        self.assertEqual(result.loc["2024-01", "original_subscribers_acquired"], 3)
+        self.assertAlmostEqual(result.loc["2024-01", "monthly_1y_revenue_ltv"], 11.5)
+        self.assertEqual(result.loc["2024-01", "yearly_1y_revenue_ltv"], 120.0)
+        self.assertAlmostEqual(
+            result.loc["2024-01", "blended_1y_revenue_ltv"],
+            143 / 3,
+        )
+        self.assertFalse(result.loc["2024-12", "is_matured"])
+        self.assertTrue(pd.isna(result.loc["2024-12", "blended_1y_revenue_ltv"]))
+
+    def test_forecast_cohort_ltv_matches_billing_schedule_and_full_year_horizon(self) -> None:
+        monthly_pricing = Pricing(2, 2, 10, 3)
+        yearly_pricing = Pricing(120, 1, 90, 12)
+        scenario = ScenarioInputs(
+            monthly_acquisition_goals=(10,) + (0,) * 11,
+            monthly_pricing=monthly_pricing,
+            yearly_pricing=yearly_pricing,
+            yearly_mix_percent=20,
+            first_renewal_improvement_percent=10,
+            subsequent_renewal_improvement_percent=5,
+        )
+        forecast = forecast_2027(self.data, scenario)
+        ltv = forecast_cohort_1y_revenue_ltv(
+            self.data,
+            scenario,
+            forecast,
+        ).set_index("acquisition_month")
+
+        monthly_ltv = revenue_ltv("monthly", monthly_pricing, 12, 10, 5)
+        yearly_ltv = revenue_ltv("yearly", yearly_pricing, 12, 10, 5)
+        january = ltv.loc["2027-01"]
+        self.assertEqual(january["monthly_subscribers_acquired"], 8)
+        self.assertEqual(january["yearly_subscribers_acquired"], 2)
+        self.assertAlmostEqual(january["monthly_1y_revenue_ltv"], monthly_ltv)
+        self.assertAlmostEqual(january["yearly_1y_revenue_ltv"], yearly_ltv)
+        self.assertAlmostEqual(
+            january["blended_1y_revenue_ltv"],
+            (8 * monthly_ltv + 2 * yearly_ltv) / 10,
+        )
+        self.assertAlmostEqual(
+            january["blended_1y_revenue_ltv"] * 10,
+            forecast["total_revenue"].sum(),
+        )
+        self.assertTrue(pd.isna(ltv.loc["2027-02", "blended_1y_revenue_ltv"]))
+
+        december_scenario = ScenarioInputs(
+            monthly_acquisition_goals=(0,) * 11 + (10,),
+            monthly_pricing=monthly_pricing,
+            yearly_pricing=yearly_pricing,
+            yearly_mix_percent=20,
+        )
+        december_forecast = forecast_2027(self.data, december_scenario)
+        december_ltv = forecast_cohort_1y_revenue_ltv(
+            self.data,
+            december_scenario,
+            december_forecast,
+        ).set_index("acquisition_month").loc["2027-12"]
+        expected_december_monthly_ltv = revenue_ltv(
+            "monthly", monthly_pricing, 12
+        )
+        expected_december_yearly_ltv = revenue_ltv(
+            "yearly", yearly_pricing, 12
+        )
+        self.assertAlmostEqual(
+            december_ltv["monthly_1y_revenue_ltv"],
+            expected_december_monthly_ltv,
+        )
+        self.assertAlmostEqual(
+            december_ltv["yearly_1y_revenue_ltv"],
+            expected_december_yearly_ltv,
+        )
+        self.assertGreater(
+            december_ltv["blended_1y_revenue_ltv"] * 10,
+            december_forecast["total_revenue"].sum(),
         )
 
 

@@ -1074,8 +1074,8 @@ def main() -> None:
     print(f"Revenue months: {len(revenue):,}")
     print(f"Charts: {len(figure_filenames)}")
     print(
-        f"Estimated billings: ${revenue['total_billings'].sum():,.2f}; "
-        f"recognized revenue: ${revenue['total_recognized'].sum():,.2f}"
+        f"Estimated billings: ${revenue['total_billings'].sum():,.0f}; "
+        f"recognized revenue: ${revenue['total_recognized'].sum():,.0f}"
     )
 
 

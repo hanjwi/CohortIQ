@@ -644,6 +644,232 @@ def annual_revenue_trend(
     return yearly.reset_index(drop=True)
 
 
+def cohort_1y_revenue_ltv(data: ForecastData) -> pd.DataFrame:
+    _validate_loaded_data(data)
+    if data.retention.empty or data.cohort_estimates.empty:
+        raise ValueError(
+            "Retention event data and cohort estimates are required to calculate "
+            "1-year cohort LTV."
+        )
+
+    acquisitions = data.acquisitions.copy()
+    acquisitions["event_date"] = pd.to_datetime(
+        acquisitions["event_date"], errors="raise"
+    )
+    if "subscription_frequency" not in acquisitions:
+        acquisitions["subscription_frequency"] = classify_frequency(acquisitions)
+    acquisitions["acquisition_month"] = (
+        acquisitions["event_date"].dt.to_period("M").astype(str)
+    )
+    cohort_fields = [
+        "acquisition_month",
+        "subscription_frequency",
+        "intro_length",
+        "next_offer_length",
+        "next_offer_price",
+    ]
+    cohort_keys = cohort_fields + ["acquired_count"]
+    cohorts = (
+        acquisitions.groupby(cohort_fields, observed=True, sort=True)
+        .agg(
+            acquired_count=("intro_price", "size"),
+            intro_price_total=("intro_price", "sum"),
+        )
+        .reset_index()
+    )
+    cohorts["window_end_month"] = (
+        pd.PeriodIndex(cohorts["acquisition_month"], freq="M") + 11
+    ).astype(str)
+    intro_billing_count = cohorts["intro_length"].clip(upper=12).where(
+        cohorts["subscription_frequency"].eq("monthly"),
+        1,
+    )
+    cohorts["intro_billings"] = (
+        cohorts["intro_price_total"] * intro_billing_count
+    )
+
+    retention_through = pd.PeriodIndex(
+        data.retention["event_month"].astype(str), freq="M"
+    ).max()
+    estimates = data.cohort_estimates.copy()
+    estimates["acquisition_month"] = estimates["acquisition_month"].astype(str)
+    estimates["event_month"] = estimates["event_month"].astype(str)
+    coverage_through = retention_through
+
+    estimates = estimates.merge(
+        cohorts[cohort_keys + ["window_end_month"]],
+        on=cohort_keys,
+        how="left",
+        validate="many_to_one",
+    )
+    if estimates["window_end_month"].isna().any():
+        raise ValueError(
+            "Cohort retention estimates do not match the acquisition cohorts."
+        )
+    first_year_renewals = estimates.loc[
+        estimates["event_month"].le(estimates["window_end_month"])
+        & estimates["event_month"].le(str(coverage_through))
+    ].copy()
+    first_year_renewals["renewal_billings"] = (
+        first_year_renewals["estimated_retained_count"]
+        * first_year_renewals["next_offer_price"]
+    )
+    renewal_totals = (
+        first_year_renewals.groupby(cohort_keys, as_index=False, sort=True)[
+            "renewal_billings"
+        ]
+        .sum()
+    )
+    cohorts = cohorts.merge(
+        renewal_totals,
+        on=cohort_keys,
+        how="left",
+        validate="one_to_one",
+    )
+    cohorts["renewal_billings"] = cohorts["renewal_billings"].fillna(0.0)
+    cohorts["first_year_gross_billings"] = (
+        cohorts["intro_billings"] + cohorts["renewal_billings"]
+    )
+
+    frequency_totals = (
+        cohorts.groupby(
+            ["acquisition_month", "subscription_frequency"],
+            as_index=False,
+            sort=True,
+        )
+        .agg(
+            original_subscribers=("acquired_count", "sum"),
+            first_year_gross_billings=("first_year_gross_billings", "sum"),
+        )
+    )
+    subscriber_counts = frequency_totals.pivot(
+        index="acquisition_month",
+        columns="subscription_frequency",
+        values="original_subscribers",
+    )
+    gross_billings = frequency_totals.pivot(
+        index="acquisition_month",
+        columns="subscription_frequency",
+        values="first_year_gross_billings",
+    )
+    category_ltv = gross_billings.div(subscriber_counts.where(subscriber_counts > 0))
+    cohort_months = pd.Index(
+        sorted(cohorts["acquisition_month"].unique()),
+        name="acquisition_month",
+    )
+    result = pd.DataFrame(index=cohort_months)
+    for frequency in FREQUENCIES:
+        result[f"{frequency}_subscribers_acquired"] = (
+            subscriber_counts[frequency].reindex(cohort_months).fillna(0).astype(int)
+            if frequency in subscriber_counts
+            else 0
+        )
+        result[f"{frequency}_1y_revenue_ltv"] = (
+            category_ltv[frequency].reindex(cohort_months)
+            if frequency in category_ltv
+            else float("nan")
+        )
+
+    result["original_subscribers_acquired"] = (
+        result["monthly_subscribers_acquired"]
+        + result["yearly_subscribers_acquired"]
+    )
+    cohort_gross_billings = gross_billings.reindex(cohort_months).sum(axis=1)
+    result["blended_1y_revenue_ltv"] = cohort_gross_billings.div(
+        result["original_subscribers_acquired"].where(
+            result["original_subscribers_acquired"] > 0
+        )
+    )
+    result["is_matured"] = pd.Series(
+        [
+            pd.Period(month, freq="M") + 11 <= coverage_through
+            for month in cohort_months
+        ],
+        index=cohort_months,
+        dtype=bool,
+    )
+    ltv_columns = [
+        "monthly_1y_revenue_ltv",
+        "yearly_1y_revenue_ltv",
+        "blended_1y_revenue_ltv",
+    ]
+    result.loc[~result["is_matured"], ltv_columns] = float("nan")
+    return result.reset_index()
+
+
+def forecast_cohort_1y_revenue_ltv(
+    data: ForecastData,
+    scenario: ScenarioInputs,
+    monthly_forecast: pd.DataFrame,
+) -> pd.DataFrame:
+    _validate_loaded_data(data)
+    _require_columns(
+        monthly_forecast,
+        {"month", "monthly_acquisitions", "yearly_acquisitions"},
+        "2027 forecast",
+    )
+    default_goal = default_monthly_acquisitions(data.acquisition_summary)
+    (
+        _,
+        monthly_pricing,
+        yearly_pricing,
+        _,
+        first_improvement,
+        subsequent_improvement,
+    ) = _validated_scenario(scenario, default_goal)
+
+    rows: list[dict[str, object]] = []
+    for row in monthly_forecast.itertuples(index=False):
+        monthly_count = int(row.monthly_acquisitions)
+        yearly_count = int(row.yearly_acquisitions)
+        total_count = monthly_count + yearly_count
+        monthly_ltv = (
+            revenue_ltv(
+                "monthly",
+                monthly_pricing,
+                12,
+                first_improvement,
+                subsequent_improvement,
+            )
+            if monthly_count
+            else float("nan")
+        )
+        yearly_ltv = (
+            revenue_ltv(
+                "yearly",
+                yearly_pricing,
+                12,
+                first_improvement,
+                subsequent_improvement,
+            )
+            if yearly_count
+            else float("nan")
+        )
+        blended_ltv = (
+            (
+                (monthly_count * monthly_ltv if monthly_count else 0.0)
+                + (yearly_count * yearly_ltv if yearly_count else 0.0)
+            )
+            / total_count
+            if total_count
+            else float("nan")
+        )
+        rows.append(
+            {
+                "acquisition_month": str(row.month),
+                "monthly_subscribers_acquired": monthly_count,
+                "yearly_subscribers_acquired": yearly_count,
+                "original_subscribers_acquired": total_count,
+                "monthly_1y_revenue_ltv": monthly_ltv,
+                "yearly_1y_revenue_ltv": yearly_ltv,
+                "blended_1y_revenue_ltv": blended_ltv,
+                "is_matured": False,
+                "cohort_status": "Scenario forecast",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def ltv_comparison(data: ForecastData, scenario: ScenarioInputs) -> pd.DataFrame:
     default_goal = default_monthly_acquisitions(data.acquisition_summary)
     (
